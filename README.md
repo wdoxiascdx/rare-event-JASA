@@ -44,5 +44,32 @@ The R scripts implement Simulation Studies 1–4 and additional simulation exper
 
 - `real_data_dcov_bit_optimized.py` implements two-stage BIT feature screening, SplitNN classification, and sensitivity analysis with respect to group size and random grouping.
 - `features_preprocessed.csv` contains the same demonstration dataset as in Section 3.4.
+- The experimental settings for SplitNN are summarized below.
+
+| Parameter | Setting |
+|---|---|
+| Data split | 80% training and 20% testing |
+| Number of stratified random splits | 10 |
+| Feature screening | Training data only |
+| Maximum group size | $G=50$ |
+| Subsampling parameter | $s\in\{5,10,15,2\log n\}$ |
+| Number of selected features | $K\in\{60,80,100,120,140\}$ |
+| Client network | Input → 4096 → 128 |
+| Server network | 128 → 64 → 2 |
+| Activation function | ReLU |
+| Dropout rate | 0.2 |
+| Optimizer | Adam |
+| Learning rate | 0.0001 |
+| Batch size | 512 |
+| Training epochs | 30 |
+| Baseline | SplitNN using all features |
+| Evaluation metrics | Test AUC and computational time |
+
+Results are averaged over ten stratified random splits. The sensitivity analysis considers $G\in\{25,50,100\}$ with five random feature partitions for each group size using the first training split.
 
 **Note:** Due to confidentiality restrictions, the full merchant dataset is unavailable. The demonstration dataset allows users to run the code, although the results will differ from those reported in the manuscript.
+
+## 4. Supplementary Materials
+
+- [p53 Mutants Dataset](https://github.com/wdoxiascdx/rare-event-JASA/releases/tag/p53-data) provides the `K8.data` file required for the p53 analysis.
+- [Sensitivity Analysis of BIT Feature Screening](https://github.com/wdoxiascdx/rare-event-JASA/releases/tag/grouping-sensitivity) provides supplementary results on the effects of random grouping and group size on the selection of the top 140 features.
