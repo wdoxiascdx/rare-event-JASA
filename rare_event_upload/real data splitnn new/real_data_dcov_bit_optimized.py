@@ -1,4 +1,4 @@
-"""Two-stage BIT screening and SplitNN, 10 stratified 80/20 splits, 30 epochs.
+"""Two-stage BIT screening and SplitNN, 100 stratified 80/20 splits, 30 epochs.
 
 Run beside features_preprocessed.csv with --device cuda --threads 18.
 Use --report RUN_FOLDER to summarize existing results without training.
@@ -34,7 +34,7 @@ from sklearn.model_selection import train_test_split
 from torch import nn
 
 SEED = 20261126
-SPLITS = range(1, 11)
+SPLITS = range(1, 101)
 METHODS = ("BIT_s5", "BIT_s10", "BIT_s15", "BIT_2logn")
 K_VALUES = (60, 80, 100, 120, 140)
 GROUP_SIZE, ALPHA = 50, 0.05
