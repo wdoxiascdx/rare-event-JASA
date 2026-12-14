@@ -49,7 +49,7 @@ The R scripts implement Simulation Studies 1–4 and additional simulation exper
 | Parameter | Setting |
 |---|---|
 | Data split | 80% training and 20% testing |
-| Number of stratified random splits | 10 |
+| Number of stratified random splits | 100 |
 | Feature screening | Training data only |
 | Maximum group size | $G=50$ |
 | Subsampling parameter | $s\in\{5,10,15,2\log n\}$ |
