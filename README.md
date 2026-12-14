@@ -65,7 +65,7 @@ The R scripts implement Simulation Studies 1–4 and additional simulation exper
 | Baseline | SplitNN using all features |
 | Evaluation metrics | Test AUC and computational time |
 
-Results are averaged over ten stratified random splits. The sensitivity analysis considers $G\in\{25,50,100\}$ with five random feature partitions for each group size using the first training split.
+Results are averaged over 100 stratified random splits. The sensitivity analysis considers $G\in\{25,50,100\}$ with five random feature partitions for each group size using the first training split.
 
 **Note:** Due to confidentiality restrictions, the full merchant dataset is unavailable. The demonstration dataset allows users to run the code, although the results will differ from those reported in the manuscript.
 
