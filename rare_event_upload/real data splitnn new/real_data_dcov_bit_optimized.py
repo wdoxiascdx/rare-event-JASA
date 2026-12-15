@@ -17,6 +17,7 @@ from pathlib import Path
 from time import perf_counter
 from zipfile import ZipFile, ZIP_DEFLATED
 
+# Parallelize across groups, with one numerical thread per worker.
 for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ[name] = "1"
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
@@ -69,8 +70,8 @@ def split_rows(y, split):
     return np.sort(train), np.sort(test)
 
 
-# Build main effects and interactions from the training data.
 def build_features(train):
+    """Use training values alone to remove constant and duplicate columns."""
     seen = set()
 
     def keep(x):
@@ -84,6 +85,7 @@ def build_features(train):
 
     names = [c for c in train if keep(train[c].to_numpy())]
     base = np.asfortranarray(train[names].to_numpy())
+    # Column -1 is a unit column, so main effects and products share one formula.
     base = np.column_stack((base, np.ones(len(train))))
     pairs = [(i, -1) for i in range(len(names))]
     numeric = {i for i, name in enumerate(names) if "=" not in name}
@@ -102,7 +104,7 @@ def expand(base, pairs, rows=None):
     return base[idx, i] * base[idx, j]
 
 
-# Select training controls for one BIT setting.
+# Groupwise BIT and marginal ranking
 def sample_controls(y, split, method):
     controls = np.flatnonzero(y == 0)
     cases = np.flatnonzero(y == 1)
@@ -119,6 +121,7 @@ def sample_controls(y, split, method):
 
 
 def within(x):
+    """Visit each unordered pair once, keeping only one distance block in memory."""
     for i in range(0, len(x), BLOCK):
         a = x[i:i + BLOCK]
         for j in range(i, len(x), BLOCK):
@@ -126,13 +129,15 @@ def within(x):
 
 
 def nonzero_rows(x):
+    """Keep nonzero rows and count copies of the zero vector within this group."""
     a = np.ascontiguousarray(x[np.any(x != 0, axis=1)])
     count = len(x) - len(a)
     return a, count, np.linalg.norm(a, axis=1).sum()
 
 
-# Compute the dcov statistic for one feature group.
 def dcov(x, y):
+    # Every zero-to-v distance equals ||v||. Count those pairs exactly, using
+    # the original sample sizes in the U-statistic and in the BIT correction.
     m, n = len(x), len(y)
     x, zeros_x, norm_x = nonzero_rows(x)
     y, zeros_y, norm_y = nonzero_rows(y)
@@ -170,8 +175,8 @@ def xi_hat(x, y):
     return 0.0 if peak <= 64 * np.finfo(float).eps * scale else 4 * squares / count
 
 
-# Estimate the variance component for one feature group.
 def calibrate(base, pairs, first_draw, split, size, grouping, group):
+    """Retry a zero variance estimate on larger, disjoint training samples."""
     used = draw = first_draw
     n1 = len(draw) // 2
     for attempt in range(5):
@@ -190,8 +195,8 @@ def calibrate(base, pairs, first_draw, split, size, grouping, group):
     return xi, attempt, len(i)
 
 
-# Compute the marginal BIT statistic for each feature.
 def marginal(x, y, pairs, factor):
+    """Sorted columns and prefix sums give the exact univariate distance sums."""
     x, y = expand(x, pairs), expand(y, pairs)
     x.sort(axis=0)
     y.sort(axis=0)
@@ -207,8 +212,8 @@ def marginal(x, y, pairs, factor):
     return scores
 
 
-# Test feature groups and rank features in the retained groups.
 def screen(base, y, pairs, split, size, grouping, pool, folder, train_rows):
+    """All row positions used in this function are local to the training sample."""
     start = perf_counter()
     critical = norm.isf(ALPHA)
     order = np.arange(len(pairs))
@@ -235,6 +240,7 @@ def screen(base, y, pairs, split, size, grouping, pool, folder, train_rows):
             xi, retries, q = estimates[g]
             se = (1 + 1 / s) * math.sqrt(2 * xi) / n1
             z = value / se if se else np.nan
+            # Retain unresolved groups without declaring them significant.
             return dict(group=g + 1, n_features=len(cols), statistic=value, xi_hat=xi,
                         variance_retries=retries, variance_sample_size_each=q, z=z,
                         p_value=norm.sf(z), retained=(se == 0 or z > critical))
@@ -275,12 +281,14 @@ def screen(base, y, pairs, split, size, grouping, pool, folder, train_rows):
     return results
 
 
+# SplitNN
 def batch_features(x, left, right):
+    # Keep only the base columns on the device, even for the all-feature model.
     return x.index_select(1, left).mul_(x.index_select(1, right)).float()
 
 
-# Prepare a reusable training step for the GPU.
 def capture_step(step, model, optimizers, x, y, stream):
+    """Capture a full CUDA batch and undo all warm-up updates before epoch 1."""
     initial = {k: v.cpu() for k, v in model.state_dict().items()}
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -298,7 +306,6 @@ def capture_step(step, model, optimizers, x, y, stream):
     return graph
 
 
-# Train the two parts of the SplitNN classifier together.
 def train_model(x, y, left, right, split, stream):
     torch.manual_seed(seed("network_init", split))
     client = nn.Sequential(nn.Linear(len(left), 4096), nn.ReLU(), nn.Dropout(0.2),
@@ -334,7 +341,7 @@ def train_model(x, y, left, right, split, stream):
         torch.manual_seed(seed("network_epoch", split, epoch))
         order = rng("minibatch_order", split, epoch).permutation(len(y))
         batches = list(torch.as_tensor(order, device=x.device).split(BATCH_SIZE))
-        if len(batches[-1]) == 1:
+        if len(batches[-1]) == 1:  # BatchNorm needs at least two observations.
             batches[-2:] = [torch.cat(batches[-2:])]
         total_loss.zero_()
         if x.is_cuda:
@@ -370,12 +377,12 @@ def predict(model, test, left, right):
                       for x in test.split(BATCH_SIZE)]).cpu().numpy()
 
 
-# Evaluate selected features and the full feature set on the same split.
 def run_models(base, y, test, test_y, test_rows, pairs, screens, split, device, stream, folder):
     x = torch.as_tensor(np.ascontiguousarray(base), device=device)
     labels = torch.as_tensor(y, device=device)
     x_test = torch.as_tensor(np.ascontiguousarray(test), device=device)
     jobs = [(m, k) for m in METHODS for k in K_VALUES] + [("NoScreening", "all")]
+    # Rotate the order across splits to balance timing comparisons.
     offset = (split - 1) * 4 % len(jobs)
     jobs = jobs[offset:] + jobs[:offset]
     if split % 2 == 0:
@@ -392,6 +399,7 @@ def run_models(base, y, test, test_y, test_rows, pairs, screens, split, device, 
         if x.is_cuda:
             torch.cuda.synchronize()
         fit_start = perf_counter()
+        # Feed the top K features in descending order of their marginal BIT statistics.
         cols = pairs[ids].copy()
         cols[cols == -1] = x.shape[1] - 1
         left, right = torch.as_tensor(cols.T.copy(), device=device)
@@ -419,10 +427,12 @@ def run_models(base, y, test, test_y, test_rows, pairs, screens, split, device, 
                    screening_plus_training_with_setup_seconds=cost + fit_with_setup)
 
 
-# Compare AUC stability and computation time across matched splits.
+# Summaries and figures
 def compare_splits(df, output):
+    """Compare all four methods within a split. Missing baselines stay missing."""
     bit = df[df.method.isin(METHODS)].copy()
     bit["K"] = bit.K.astype(int)
+    # Use the same split IDs across the five K values, including in partial runs.
     auc = bit.pivot(index="split", columns=["K", "method"], values="test_auc")
     grid = pd.MultiIndex.from_product([K_VALUES, METHODS])
     auc = auc.reindex(columns=grid).dropna() * 100
@@ -483,7 +493,6 @@ def save_figure(fig, path):
     plt.close(fig)
 
 
-# Summarize and plot test AUC and computation time.
 def summarize_models(models, output):
     df = pd.DataFrame(models)
     summary = df.groupby(["method", "K"], sort=False, as_index=False).agg(
@@ -521,7 +530,6 @@ def summarize_models(models, output):
     save_figure(fig, output / "performance_comparison")
 
 
-# Assess how group size and random grouping affect feature selection.
 def sensitivity(base, y, pairs, train_rows, pool, output):
     records, selections, overlaps = [], [], []
     for size in GROUP_SIZES:
@@ -554,12 +562,12 @@ def sensitivity(base, y, pairs, train_rows, pool, output):
     fig, axes = plt.subplots(1, 3, figsize=(12, 3.7))
     for method in METHODS:
         rows = summary[summary.method == method]
-        top = scores[(scores.method == method) & (scores.K == max(K_VALUES))]
+        top = scores[(scores.method == method) & (scores.K == 140)]
         axes[0].plot(rows.G, rows.mean_screening_seconds, "o-", label=method)
         axes[1].plot(rows.G, rows.mean_retained_fraction, "o-")
         axes[2].plot(top.G, top.mean_jaccard, "o-")
     axes[0].legend(frameon=False)
-    for ax, label in zip(axes, ["Screening time (s)", "Retained fraction", f"Top-{max(K_VALUES)} set similarity"]):
+    for ax, label in zip(axes, ["Screening time (s)", "Retained fraction", "Top-140 Jaccard"]):
         ax.set(xticks=GROUP_SIZES, xlabel="Group size G", ylabel=label)
     save_figure(fig, output / "sensitivity_analysis")
 
