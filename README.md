@@ -38,12 +38,12 @@ The R scripts implement Simulation Studies 1–4 and additional simulation exper
 ### 3.4 Merchant Dataset (`shouqianba real data`)
 
 - `shouqianba_real_data_parallel.R` implements RIT and BIT for the seven merchant feature groups.
-- `features_preprocessed.csv` contains a preprocessed subset of 170 merchant observations for demonstration purposes.
+- `features_preprocessed.csv` contains a preprocessed synthetic dataset for demonstration purposes.
 
 ### 3.5 Feature Screening and SplitNN (`real data splitnn new`)
 
 - `real_data_dcov_bit_optimized.py` implements two-stage BIT feature screening, SplitNN classification, and sensitivity analysis with respect to group size and random grouping.
-- `features_preprocessed.csv` contains the same demonstration dataset as in Section 3.4.
+- `features_preprocessed.csv` contains the same synthetic dataset as in Section 3.4.
 - The experimental settings for SplitNN are summarized below.
 
 | Parameter | Setting |
