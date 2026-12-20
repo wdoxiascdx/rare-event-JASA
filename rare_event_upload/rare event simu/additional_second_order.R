@@ -1,6 +1,6 @@
 additional_config <- list(
   n_shape = 10000L, n1_shape = c(50L, 100L, 150L, 200L),
-  n_sparse = c(2000L, 3000L, 5000L), n1_sparse = c(20L, 30L, 50L, 100L),
+  n_sparse = c(2000L, 3000L, 5000L), n1_sparse = c(30L, 50L, 100L),
   second_s_fixed = c(5, 10, 15), s_multiplier = 2,
   p_shape = 50L, active_shape = 20L,
   skew_log_variance = 2,
@@ -8,10 +8,9 @@ additional_config <- list(
   mixture_mean = 1, mixture_variance = 2,
   p_sparse = 500L, active_sparse = 10L, sparse_shift = 0.45, sparse_rho = 0.2,
   T_sim = 1000L, num_cores = 18L, progress_batch = 180L, block_size = 512L,
-  n_calibration = 1000L, T_calibration = 80L,
   seed = 20261130L,
   run_families = c("shape", "sparse"),
-  output_dir = "additional_second_order_n10000_p50_and_sparse_results"
+  output_dir = "additional_second_order_results"
 )
 
 ex_set_seed <- function(seed) assign(".Random.seed", seed, envir = .GlobalEnv)
@@ -128,17 +127,12 @@ ex_within <- function(X, block_size, keep = NULL, details = FALSE) {
   list(total = total, selected = selected, square = square, rows = rows)
 }
 
-ex_Uxx <- function(M, n) {
-  (M$square - 2 * colSums(M$rows^2) / (n - 2) +
-     M$total^2 / ((n - 1) * (n - 2))) / (n * (n - 3))
-}
-
 ex_bit_settings <- function(n, n1, cfg) {
   s <- c(cfg$second_s_fixed, cfg$s_multiplier * log(n))
   method <- c(paste0("BIT_s", cfg$second_s_fixed), "BIT_2logn")
-  target <- s * n1
+  target <- floor(s * n1)
   if (any(!is.finite(s) | s < 1 | target <= 1 | target >= n - n1) ||
-      anyDuplicated(method)) stop("Second-order BIT requires s >= 1 and 1 < s*n1 < n-n1.")
+      anyDuplicated(method)) stop("Second-order BIT requires s >= 1 and 1 < floor(s*n1) < n-n1.")
   data.frame(method = method, s = s, n0_target = target,
              inclusion_probability = target / (n - n1))
 }
@@ -189,21 +183,15 @@ ex_cross_many <- function(X0, X1, keep, block_size) {
   list(total = total, selected = selected)
 }
 
-# Compute the dcov and IPcov statistics.
+# Compute dcov and IPcov from pairwise distance sums.
 ex_second_stat <- function(case_sum, control_sum, cross_sum, a, m, target) {
   if (m < 2L) return(c(dcov = 0, IPcov = 0))
   (4 * (m - 1) * (a - 1) * cross_sum - 2 * a * (a - 1) * control_sum -
      2 * m * (m - 1) * case_sum) / (a * (a - 1) * target * (target - 1))
 }
 
-ex_second_variance <- function(a, b, target, xi02) {
-
-  q <- target / b
-  B2 <- b * (b - 1) * q^2
-  B3 <- B2 * (b - 2) * q; B4 <- B3 * (b - 3) * q
-  (2 * xi02 * a / (a - 1) * (B4 + 4 * B3 + 2 * B2) +
-     4 * xi02 * a * (B3 + B2) + 2 * xi02 * a^2 * B2) /
-    (target^2 * (target - 1)^2)
+ex_second_variance <- function(xi02, s = Inf) {
+  2 * xi02 * (1 + 1 / s)^2
 }
 
 ex_RB_rows <- function(T_value, variance, setting, method, m, target, sigma2 = NA_real_) {
@@ -218,7 +206,7 @@ ex_RB_rows <- function(T_value, variance, setting, method, m, target, sigma2 = N
              p_value = if (first) 2 * pnorm(-abs(Z)) else pnorm(Z, lower.tail = FALSE),
              critical_05 = qnorm(if (first) 0.975 else 0.95),
              critical_01 = qnorm(if (first) 0.995 else 0.99),
-             calibration = if (first) "normal_two_sided" else "normal_upper_independent_xi",
+             calibration = if (first) "normal_two_sided" else "normal_upper_pooled_xi",
              Uxy = NA_real_, Uxx = NA_real_, Uyy = NA_real_, sigma2 = sigma2,
              s = if (method == "BIT") setting$s else NA_real_,
              n0_target = target, n0_used = m,
@@ -245,7 +233,7 @@ ex_settings <- function(cfg) {
   sparse <- expand.grid(n = cfg$n_sparse, n1 = cfg$n1_sparse,
                         stringsAsFactors = FALSE)
   sparse$family <- "sparse"
-  sparse$setting_id <- 12L + seq_len(nrow(sparse))
+  sparse$setting_id <- 12L + length(cfg$n_sparse) + seq_len(nrow(sparse))
   z <- rbind(shape, sparse)
   if (anyDuplicated(z[, c("family", "n", "n1")]) || anyDuplicated(z$setting_id))
     stop("Duplicate sample size setting or random stream ID.")
@@ -257,14 +245,19 @@ ex_settings <- function(cfg) {
   z
 }
 
-# Estimate the variance components for both tests.
-ex_xi_once <- function(task, cfg, family) {
-  ex_set_seed(task$seed)
-  p <- if (family == "shape") cfg$p_shape else cfg$p_sparse
-  rho <- if (family == "shape") 0 else cfg$sparse_rho
-  X <- ex_generate_X(cfg$n_calibration, p, rho)
-  xi <- 4 * ex_Uxx(ex_within(X, cfg$block_size, details = TRUE), nrow(X))
-  data.frame(replication = task$replication, dcov = unname(xi[1]), IPcov = unname(xi[2]))
+# Estimate xi_{0,2} from two disjoint subsamples of the pooled data.
+ex_xi_once <- function(X, n1, index) {
+  A <- X[index[seq_len(n1)], , drop = FALSE]
+  B <- X[index[n1 + seq_len(n1)], , drop = FALSE]
+  within <- ex_distances(A, A)
+  cross <- ex_distances(A, B)
+  vapply(names(within), function(metric) {
+    D <- within[[metric]]
+    m <- rowMeans(cross[[metric]])
+    upper <- upper.tri(D)
+    H <- outer(m, m, "+") - D - 2 * mean(m) + mean(D[upper])
+    4 * mean(H[upper]^2)
+  }, numeric(1))
 }
 
 # Generate case features for the selected scenario.
@@ -297,7 +290,7 @@ ex_cases <- function(base_cases, scenario, cfg) {
 }
 
 # Compare RIT and BIT within one replication.
-ex_once <- function(task, setting, cfg, xi02) {
+ex_once <- function(task, setting, cfg) {
   ex_set_seed(task$seed)
   a <- setting$n1; b <- setting$n - a
   X0 <- ex_generate_X(b, setting$p, setting$rho)
@@ -307,18 +300,22 @@ ex_once <- function(task, setting, cfg, xi02) {
   colnames(keep) <- rules$method
   controls <- ex_within_many(X0, cfg$block_size, keep)
   scenarios <- if (setting$family == "shape") c("null", "skewness", "kurtosis", "multimodal") else c("null", "sparse")
+  case_sets <- lapply(scenarios, function(scenario) ex_cases(base_cases, scenario, cfg))
+  index <- sample.int(setting$n, 2L * a)
   records <- list()
-  for (scenario in scenarios) {
-    X1 <- ex_cases(base_cases, scenario, cfg)
+  for (j in seq_along(scenarios)) {
+    scenario <- scenarios[j]
+    X1 <- case_sets[[j]]
+    xi02 <- ex_xi_once(rbind(X0, X1), a, index)
     cases <- ex_within(X1, cfg$block_size)$total
     cross <- ex_cross_many(X0, X1, keep, cfg$block_size)
     record <- ex_RB_rows(ex_second_stat(cases, controls$total, cross$total, a, b, b),
-                         ex_second_variance(a, b, b, xi02), setting, "RIT", b, b)
+                         ex_second_variance(xi02), setting, "RIT", b, b)
     for (k in seq_len(nrow(rules))) {
       m <- sum(keep[, k]); target <- rules$n0_target[k]
       local_setting <- setting; local_setting$s <- rules$s[k]
       ans <- ex_RB_rows(ex_second_stat(cases, controls$selected[k, ], cross$selected[k, ], a, m, target),
-                        ex_second_variance(a, b, target, xi02), local_setting, "BIT", m, target)
+                        ex_second_variance(xi02, rules$s[k]), local_setting, "BIT", m, target)
       ans$method <- rules$method[k]
       record <- rbind(record, ans)
     }
@@ -365,10 +362,10 @@ ex_tables <- function(summary, cfg) {
   }
 }
 
-# Compare RIT and BIT under changes in distribution shape and sparse signals.
+# Compare RIT and BIT under distributional differences and sparse mean shifts.
 run_additional <- function(cfg = additional_config) {
   sample_sizes <- c(cfg$n_shape, cfg$n1_shape, cfg$n_sparse, cfg$n1_sparse)
-  stopifnot(cfg$T_sim >= 2L, cfg$T_calibration >= 2L, cfg$n_calibration >= 4L,
+  stopifnot(cfg$T_sim >= 2L,
             cfg$num_cores >= 1L, cfg$block_size >= 1L, cfg$progress_batch >= 1L,
             length(cfg$n_shape) > 0L, length(cfg$n1_shape) > 0L,
             length(cfg$n_sparse) > 0L, length(cfg$n1_sparse) > 0L,
@@ -393,7 +390,7 @@ run_additional <- function(cfg = additional_config) {
     dir.create(file.path(cfg$output_dir, sub), recursive = TRUE, showWarnings = FALSE)
   env <- environment(run_additional)
   fun_names <- c("ex_set_seed", "ex_group_seeds", "ex_tasks", "ex_progress", "ex_batches",
-                 "ex_generate_X", "ex_distances", "ex_within", "ex_Uxx", "ex_bit_settings",
+                 "ex_generate_X", "ex_distances", "ex_within", "ex_bit_settings",
                  "ex_within_many", "ex_cross_many", "ex_second_stat", "ex_second_variance",
                  "ex_RB_rows", "ex_merge_rows", "ex_settings", "ex_xi_once", "ex_cases",
                  "ex_once", "ex_summary", "ex_tables")
@@ -428,33 +425,12 @@ run_additional <- function(cfg = additional_config) {
   timing_file <- file.path(cfg$output_dir, "timing.csv")
   summary <- if (file.exists(summary_file)) read.csv(summary_file) else NULL
   timing <- if (file.exists(timing_file)) read.csv(timing_file) else NULL
-  xi02 <- list(); xi_rows <- list()
-  for (family in unique(selected$family)) {
-    group <- match(family, c("shape", "sparse"))
-    cal <- ex_batches(cl, ex_tasks(roots[[group]], cfg$T_calibration, stride = 1L),
-                      ex_xi_once, list(cfg = cfg, family = family),
-                      file.path(cfg$output_dir, "checkpoints", paste0("xi_", family, ".rds")),
-                      paste0("xi ", family), cfg$progress_batch)
-    xi02[[family]] <- colMeans(cal$raw[, c("dcov", "IPcov")])
-    if (any(!is.finite(xi02[[family]]) | xi02[[family]] <= 0)) stop("The calibrated xi must be finite and positive.")
-    xi_rows[[family]] <- data.frame(family = family, statistic = names(xi02[[family]]),
-                                    n_calibration = cfg$n_calibration, T_calibration = cfg$T_calibration,
-                                    xi02 = unname(xi02[[family]]),
-                                    MCSE = apply(cal$raw[, c("dcov", "IPcov")], 2, sd) / sqrt(cfg$T_calibration))
-    write.csv(cal$raw, file.path(cfg$output_dir, paste0("xi_", family, "_replications.csv")), row.names = FALSE)
-    timing <- ex_merge_rows(timing, data.frame(task = paste0("xi_", family), n_rep = cfg$T_calibration,
-                                              wall_sec = cal$wall_sec), "task")
-  }
-  xi_file <- file.path(cfg$output_dir, "xi_calibration.csv")
-  xi_previous <- if (file.exists(xi_file)) read.csv(xi_file) else NULL
-  xi_table <- ex_merge_rows(xi_previous, do.call(rbind, xi_rows), "family")
-  write.csv(xi_table, xi_file, row.names = FALSE)
   for (j in seq_len(nrow(selected))) {
     setting <- selected[j, ]; key <- sprintf("%s_n%d_n1_%d", setting$family, setting$n, setting$n1)
     cat(sprintf("\nSetting %d/%d (%s, p=%d). RIT and the four BIT settings share the same data and distances.\n",
                 j, nrow(selected), key, setting$p))
     ans <- ex_batches(cl, ex_tasks(roots[[setting$setting_id + 2L]], cfg$T_sim, stride = 1L),
-                      ex_once, list(setting = setting, cfg = cfg, xi02 = xi02[[setting$family]]),
+                      ex_once, list(setting = setting, cfg = cfg),
                       file.path(cfg$output_dir, "checkpoints", paste0(key, ".rds")), key, cfg$progress_batch)
     write.csv(ans$raw, file.path(cfg$output_dir, "replications", paste0(key, ".csv")), row.names = FALSE)
     current <- ex_summary(ans$raw)
@@ -466,7 +442,7 @@ run_additional <- function(cfg = additional_config) {
     print(current[, c("scenario", "statistic", "method", "n_rep", "type", "rate_05", "MCSE")], row.names = FALSE)
   }
   cat("\nDone. Results saved in ", normalizePath(cfg$output_dir, winslash = "/"), "\n", sep = "")
-  invisible(list(summary = summary, timing = timing, xi = xi_rows))
+  invisible(list(summary = summary, timing = timing))
 }
 
 if (!isTRUE(getOption("additional.functions_only", FALSE))) {

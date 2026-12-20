@@ -6,7 +6,7 @@ lp_case_sizes <- function(n, first = FALSE) {
 
 study3_config <- list(
   first_settings = lp_case_sizes(c(10000L, 40000L, 160000L, 1000000L), first = TRUE),
-  second_settings = expand.grid(n1 = c(20L, 30L, 50L, 100L), n = c(2000L, 3000L, 5000L)),
+  second_settings = expand.grid(n1 = c(30L, 50L, 100L), n = c(2000L, 3000L, 5000L)),
   first_delta0_values = 1:3,
   second_delta0_values = 1:3,
   p = 50L, rho = 0.2,
@@ -19,9 +19,8 @@ study3_config <- list(
   num_cores = 18L,
   progress_batch = 180L,
   block_size = 512L,
-  n_calibration = 1000L, T_calibration = 80L,
   seed = 20261126L,
-  output_dir = "study3_first_second_s5_10_15_2logn_alpha05"
+  output_dir = "study3_local_power_results"
 )
 
 lp_group_seeds <- function(seed, count) {
@@ -128,16 +127,19 @@ lp_cross <- function(X0, X1, keep, block_size) {
   list(total = total, selected = selected)
 }
 
-# Estimate the variance components for the second-order tests.
-lp_xi_once <- function(task, cfg) {
-  lp_set_seed(task$seed)
-  X <- lp_generate_X(cfg$n_calibration, cfg$p, cfg$rho)
-  M <- lp_within(X, cfg$block_size, details = TRUE)
-  n <- nrow(X)
-  xi <- 4 * (M$square - 2 * colSums(M$rows^2) / (n - 2) +
-               M$total^2 / ((n - 1) * (n - 2))) / (n * (n - 3))
-  data.frame(replication = task$replication, dcov = unname(xi["dcov"]),
-             IPcov = unname(xi["IPcov"]), worker_pid = Sys.getpid())
+# Estimate xi_{0,2} from two disjoint subsamples of the pooled data.
+lp_xi_once <- function(X, n1, index) {
+  A <- X[index[seq_len(n1)], , drop = FALSE]
+  B <- X[index[n1 + seq_len(n1)], , drop = FALSE]
+  within <- lp_distances(A, A)
+  cross <- lp_distances(A, B)
+  vapply(names(within), function(metric) {
+    D <- within[[metric]]
+    m <- rowMeans(cross[[metric]])
+    upper <- upper.tri(D)
+    H <- outer(m, m, "+") - D - 2 * mean(m) + mean(D[upper])
+    4 * mean(H[upper]^2)
+  }, numeric(1))
 }
 
 lp_second_stat <- function(case_sum, control_sum, cross_sum, n1, m, target) {
@@ -147,15 +149,8 @@ lp_second_stat <- function(case_sum, control_sum, cross_sum, n1, m, target) {
     (n1 * (n1 - 1) * target * (target - 1))
 }
 
-lp_second_variance <- function(n1, n0, target, xi02) {
-
-  prob <- target / n0
-  B2 <- n0 * (n0 - 1) * prob^2
-  B3 <- B2 * (n0 - 2) * prob
-  B4 <- B3 * (n0 - 3) * prob
-  (2 * xi02 * n1 / (n1 - 1) * (B4 + 4 * B3 + 2 * B2) +
-     4 * xi02 * n1 * (B3 + B2) + 2 * xi02 * n1^2 * B2) /
-    (target^2 * (target - 1)^2)
+lp_second_variance <- function(xi02, s = Inf) {
+  2 * xi02 * (1 + 1 / s)^2
 }
 
 lp_kendall_sum <- function(X1, sorted_X0) {
@@ -171,13 +166,8 @@ lp_first_stat <- function(X1, control_sum, sorted_X0, target) {
     Kendall = lp_kendall_sum(X1, sorted_X0) / (length(X1) * target))
 }
 
-lp_first_variance <- function(n1, n0, target, sigma2, bit) {
-
-  if (!bit) return(c(Pearson = sigma2 * (1 + n1 / n0),
-                    Kendall = (n1 + n0 + 1) / (3 * n0)))
-  prob <- target / n0
-  c(Pearson = sigma2 * (1 + n1 / target + (1 - prob) / target),
-    Kendall = (1 + n1 / target + (2 - prob) / target) / 3)
+lp_first_variance <- function(sigma2, s = Inf) {
+  (1 + 1 / s) * c(Pearson = sigma2, Kendall = 1 / 3)
 }
 
 lp_record <- function(T_value, variance, setting, cfg, task, method, delta0,
@@ -210,7 +200,7 @@ lp_record <- function(T_value, variance, setting, cfg, task, method, delta0,
              row.names = NULL, check.names = FALSE)
 }
 
-# Evaluate first-order tests across local alternatives.
+# Evaluate first-order tests under local mixture alternatives.
 lp_first_once <- function(task, cfg, setting) {
   lp_set_seed(task$seed)
   delta0_values <- cfg$first_delta0_values
@@ -234,7 +224,7 @@ lp_first_once <- function(task, cfg, setting) {
     X1 <- base_cases + cfg$first_mean_shift * shifted
     sigma2 <- (sumsq0 + sum(X1^2) - (sum0 + sum(X1))^2 / setting$n) / (setting$n - 1)
     TR <- lp_first_stat(X1, sum0, sorted0, b)
-    VR <- lp_first_variance(a, b, b, sigma2, FALSE)
+    VR <- lp_first_variance(sigma2)
     record <- lp_record(TR, VR, setting, cfg, task, "RIT", delta0,
                          sum(shifted), b, b, sigma2)
     record$bit_s <- NA_real_
@@ -242,7 +232,7 @@ lp_first_once <- function(task, cfg, setting) {
     for (k in seq_len(nrow(rules))) {
       m <- length(sorted_sub[[k]]); target <- rules$n0_target[k]
       TB <- lp_first_stat(X1, sum_sub[k], sorted_sub[[k]], target)
-      VB <- lp_first_variance(a, b, target, sigma2, TRUE)
+      VB <- lp_first_variance(sigma2, rules$s[k])
       record <- lp_record(TB, VB, setting, cfg, task, rules$method[k], delta0,
                            sum(shifted), m, target, sigma2)
       record$bit_s <- rules$s[k]
@@ -255,9 +245,9 @@ lp_first_once <- function(task, cfg, setting) {
 lp_first_bit_settings <- function(n, n1, cfg) {
   s <- c(cfg$first_s_fixed, cfg$s_multiplier * log(n))
   method <- c(paste0("BIT_s", cfg$first_s_fixed), "BIT_2logn")
-  target <- s * n1
+  target <- floor(s * n1)
   if (any(!is.finite(s) | s < 1 | target <= 1 | target >= n - n1) ||
-      anyDuplicated(method)) stop("First-order BIT requires s >= 1 and 1 < s*n1 < n-n1.")
+      anyDuplicated(method)) stop("First-order BIT requires s >= 1 and 1 < floor(s*n1) < n-n1.")
   data.frame(method = method, s = s, n0_target = target,
              inclusion_probability = target / (n - n1))
 }
@@ -265,9 +255,9 @@ lp_first_bit_settings <- function(n, n1, cfg) {
 lp_bit_settings <- function(n, n1, cfg) {
   s <- c(cfg$second_s_fixed, cfg$s_multiplier * log(n))
   method <- c(paste0("BIT_s", cfg$second_s_fixed), "BIT_2logn")
-  target <- s * n1
+  target <- floor(s * n1)
   if (any(!is.finite(s) | s < 1 | target <= 1 | target >= n - n1) ||
-      anyDuplicated(method)) stop("Second-order BIT requires s >= 1 and 1 < s*n1 < n-n1.")
+      anyDuplicated(method)) stop("Second-order BIT requires s >= 1 and 1 < floor(s*n1) < n-n1.")
   data.frame(method = method, s = s, n0_target = target,
              inclusion_probability = target / (n - n1))
 }
@@ -318,7 +308,7 @@ lp_cross_many <- function(X0, X1, keep, block_size) {
   list(total = total, selected = selected)
 }
 
-# Evaluate second-order tests across local alternatives.
+# Evaluate second-order tests under local mixture alternatives.
 lp_second_once <- function(task, cfg, setting) {
   lp_set_seed(task$seed)
   delta0_values <- cfg$second_delta0_values
@@ -329,6 +319,7 @@ lp_second_once <- function(task, cfg, setting) {
   mixture_u <- runif(a)
   keep <- outer(runif(b), rules$inclusion_probability, "<")
   colnames(keep) <- rules$method
+  index <- sample.int(setting$n, 2L * a)
   controls <- lp_within_many(X0, cfg$block_size, keep)
   records <- list()
   for (j in seq_along(delta0_values)) {
@@ -337,17 +328,18 @@ lp_second_once <- function(task, cfg, setting) {
     X1 <- base_cases
     X1[shifted, seq_len(cfg$signal_dimensions)] <-
       X1[shifted, seq_len(cfg$signal_dimensions), drop = FALSE] + cfg$mean_shift
+    xi02 <- lp_xi_once(rbind(X0, X1), a, index)
     cases <- lp_within(X1, cfg$block_size)$total
     cross <- lp_cross_many(X0, X1, keep, cfg$block_size)
     TR <- lp_second_stat(cases, controls$total, cross$total, a, b, b)
-    record <- lp_record(TR, setting$variance_RIT, setting, cfg, task,
+    record <- lp_record(TR, lp_second_variance(xi02), setting, cfg, task,
                          "RIT", delta0, sum(shifted), b, b)
     record$bit_s <- NA_real_
     records[[length(records) + 1L]] <- record
     for (k in seq_len(nrow(rules))) {
       m <- sum(keep[, k]); target <- rules$n0_target[k]
       TB <- lp_second_stat(cases, controls$selected[k, ], cross$selected[k, ], a, m, target)
-      record <- lp_record(TB, lp_second_variance(a, b, target, setting$xi02), setting,
+      record <- lp_record(TB, lp_second_variance(xi02, rules$s[k]), setting,
                            cfg, task, rules$method[k], delta0, sum(shifted), m, target)
       record$bit_s <- rules$s[k]
       records[[length(records) + 1L]] <- record
@@ -468,14 +460,16 @@ run_study3 <- function(cfg = study3_config) {
                     transform(cfg$second_settings, stage = "second"))
   stopifnot(length(cfg$run_stages) > 0L, all(cfg$run_stages %in% c("first", "second")))
   settings$id <- seq_len(nrow(settings))
+  second <- settings$stage == "second"
+  settings$id[second] <- settings$id[second] + match(settings$n[second], unique(settings$n[second]))
   settings$rng_group <- settings$id + 1L
   settings$n0 <- settings$n - settings$n1
   settings$bit_s <- cfg$s_multiplier * log(settings$n)
-  settings$n0_target <- settings$bit_s * settings$n1
+  settings$n0_target <- floor(settings$bit_s * settings$n1)
   settings$case_fraction <- settings$n1 / settings$n
   settings$control_sampling_probability <- settings$n0_target / settings$n0
   stopifnot(cfg$T_sim >= 2L, cfg$num_cores >= 1L, cfg$progress_batch >= 1L,
-            cfg$block_size >= 1L, cfg$n_calibration >= 4L, cfg$T_calibration >= 2L,
+            cfg$block_size >= 1L,
             cfg$p >= cfg$signal_dimensions, cfg$signal_dimensions >= 1L,
             abs(cfg$rho) < 1, cfg$alpha > 0, cfg$alpha < 1,
             all(settings$n1 >= 2L), all(settings$n0 >= 2L),
@@ -514,7 +508,7 @@ run_study3 <- function(cfg = study3_config) {
   manifest <- file.path(checkpoint_dir, "signature.rds")
   if (file.exists(manifest)) {
     if (!identical(readRDS(manifest), signature)) {
-      stop("The model, calibration, functions or R version differ from the saved run. Choose a new output_dir.")
+      stop("The model, functions or R version differ from the saved run. Choose a new output_dir.")
     }
   } else saveRDS(signature, manifest)
   saveRDS(cfg, file.path(cfg$output_dir, "config_used.rds"))
@@ -523,10 +517,9 @@ run_study3 <- function(cfg = study3_config) {
   write.csv(first_bit_rules, file.path(cfg$output_dir, "first_order_bit_settings.csv"), row.names = FALSE)
   write.csv(bit_rules, file.path(cfg$output_dir, "second_order_bit_settings.csv"), row.names = FALSE)
 
-  roots <- lp_group_seeds(cfg$seed, nrow(settings) + 1L)
-  seed_bank <- lapply(seq_along(roots), function(i) {
-    lp_rep_seeds(roots[[i]], if (i == 1L) cfg$T_calibration else cfg$T_sim)
-  })
+  roots <- lp_group_seeds(cfg$seed, max(settings$rng_group))
+  seed_bank <- vector("list", length(roots))
+  for (i in settings$rng_group) seed_bank[[i]] <- lp_rep_seeds(roots[[i]], cfg$T_sim)
   saveRDS(seed_bank, file.path(cfg$output_dir, "replication_seeds.rds"))
 
   Sys.setenv(OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1", MKL_NUM_THREADS = "1",
@@ -549,29 +542,12 @@ run_study3 <- function(cfg = study3_config) {
     NULL
   }))
 
-  cat("\nCalibrating xi independently for second-order standardization only. This step does not estimate test size.\n")
-  calibration <- lp_run_batch(cl, seed_bank[[1L]], lp_xi_once, cfg, NULL,
-                              file.path(checkpoint_dir, "xi.rds"), "xi calibration")
-  xi02 <- colMeans(calibration$raw[, c("dcov", "IPcov")])
-  if (any(!is.finite(xi02)) || any(xi02 <= 0)) stop("The xi calibration did not yield a finite, positive variance estimate.")
-  xi_table <- data.frame(statistic = names(xi02), p = cfg$p, rho = cfg$rho,
-                         n_calibration = cfg$n_calibration, T_calibration = cfg$T_calibration,
-                         xi02 = unname(xi02), xi11 = unname(xi02 / 4), xi20 = unname(xi02),
-                         xi_MCSE = unname(vapply(calibration$raw[, names(xi02)], sd, numeric(1)) /
-                                             sqrt(cfg$T_calibration)))
-  write.csv(xi_table, file.path(cfg$output_dir, "xi_calibration.csv"), row.names = FALSE)
-  write.csv(calibration$raw, file.path(cfg$output_dir, "xi_replications.csv"), row.names = FALSE)
-
   records <- vector("list", nrow(settings))
   timing <- settings[, c("id", "stage", "n", "n1")]
   timing$completed_replications <- cfg$T_sim
   timing$wall_seconds <- NA_real_
   for (g in which(settings$stage %in% cfg$run_stages)) {
     setting <- as.list(settings[g, ])
-    if (setting$stage == "second") {
-      setting$variance_RIT <- lp_second_variance(setting$n1, setting$n0, setting$n0, xi02)
-      setting$xi02 <- xi02
-    }
     cat(sprintf("\nSetting %d/%d, %s-order tests, n=%d, n1=%d, s=%.4f\n",
                 g, nrow(settings), setting$stage, setting$n, setting$n1, setting$bit_s))
     delta0_values <- if (setting$stage == "first") cfg$first_delta0_values else cfg$second_delta0_values
@@ -579,7 +555,7 @@ run_study3 <- function(cfg = study3_config) {
     cat("BIT uses s = 5, 10, 15, 2*log(n). RIT is computed once per statistic.\n")
     fun <- if (setting$stage == "first") lp_first_once else lp_second_once
     saved <- lp_run_batch(cl, seed_bank[[setting$rng_group]], fun, cfg, setting,
-                          file.path(checkpoint_dir, sprintf("setting_%02d.rds", g)),
+                          file.path(checkpoint_dir, sprintf("setting_%02d.rds", setting$id)),
                           paste0(setting$stage, " n=", setting$n, " n1=", setting$n1))
     records[[g]] <- saved$raw
     timing$wall_seconds[g] <- saved$elapsed
@@ -616,7 +592,7 @@ run_study3 <- function(cfg = study3_config) {
   }
   cat("\nDone. Results saved in ", normalizePath(cfg$output_dir, winslash = "/"), "\n", sep = "")
   invisible(list(first = results$first, second = results$second, tables = tables,
-                 paired = paired, xi = xi_table, settings = settings, timing = timing))
+                 paired = paired, settings = settings, timing = timing))
 }
 
 if (!isTRUE(getOption("study3.functions_only", FALSE))) {

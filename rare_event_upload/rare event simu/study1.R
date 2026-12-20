@@ -5,13 +5,13 @@ study1_config <- list(
   study1_first_n1 = c(50L, 100L, 200L, 500L),
   study1_second_n = c(200L, 500L, 1000L, 2000L, 5000L),
   study1_second_fixed_n1 = 50L, study1_second_fixed_n = 5000L,
-  study1_second_n1 = c(20L, 30L, 50L, 100L),
+  study1_second_n1 = c(30L, 50L, 100L),
   first_mean_shift = 0.20, first_logistic_beta = 0.20,
   p = 50L, rho = 0.2, active_p = 10L,
   second_mean_shift = 0.25, second_logistic_beta = 0.2,
   block_size = 512L, seed = 20261126L,
   run_orders = c("first", "second"),
-  output_dir = "study1_5000_results"
+  output_dir = "study1_results"
 )
 
 s1_settings <- function(cfg) {
@@ -35,6 +35,7 @@ s1_settings <- function(cfg) {
   }
   out <- do.call(rbind, out); rownames(out) <- NULL
   out$setting_id <- seq_len(nrow(out))
+  out$setting_id <- out$setting_id + as.integer(out$setting_id >= 14L)
   out
 }
 
@@ -196,7 +197,7 @@ s1_Uxx <- function(M, n) {
      M$total^2 / ((n - 1) * (n - 2))) / (n * (n - 3))
 }
 
-# Test for association using Pearson and Kendall correlations.
+# Test for association using Pearson's r and Kendall's tau-a.
 s1_classical_first <- function(data) {
   X <- data$X; Y <- data$Y; n <- length(X); a <- sum(Y); b <- n - a
   r <- cor(X, Y)
@@ -204,9 +205,7 @@ s1_classical_first <- function(data) {
   ranks <- rank(X, ties.method = "average")
   S <- 2 * sum(ranks[Y == 1L]) - a * (n + 1)
   variance_S <- 4 * a * b * sum((ranks - (n + 1) / 2)^2) / (n * (n - 1))
-  tie_sizes <- if (anyDuplicated(X)) rle(sort(X))$lengths else 1L
-  pairs_X <- n * (n - 1) / 2 - sum(tie_sizes * (tie_sizes - 1) / 2)
-  tau <- S / sqrt(pairs_X * a * b)
+  tau <- 2 * S / (n * (n - 1))
   z <- c(Pearson = t_value, Kendall = S / sqrt(variance_S))
   data.frame(method = "Classical", statistic = names(z),
              estimate = c(r, tau), scaled_statistic = c(t_value, S),
@@ -302,7 +301,7 @@ s1_summary <- function(raw) {
   ans <- do.call(rbind, out); rownames(ans) <- NULL; ans
 }
 
-# Estimate size-adjusted power using null simulations.
+# Estimate size-adjusted power using simulated null quantiles.
 s1_adjusted <- function(raw) {
   groups <- split(raw, interaction(raw$method, raw$statistic, drop = TRUE))
   out <- lapply(groups, function(d) {
@@ -378,11 +377,11 @@ run_study1 <- function(cfg = study1_config) {
   signature <- list(config = signature_cfg, functions = lapply(mget(fun_names, fun_env),
                                                               function(f) list(formals(f), body(f))))
   manifest_file <- file.path(cfg$output_dir, "run_manifest.rds")
-  group_seeds <- s1_group_seeds(cfg$seed, nrow(settings) + 1L)
+  group_seeds <- s1_group_seeds(cfg$seed, max(settings$setting_id) + 1L)
   if (file.exists(manifest_file)) {
     previous <- readRDS(manifest_file)
     if (!identical(previous$signature, signature)) {
-      stop("This directory contains results from different settings or a different code version. Choose a new output_dir.")
+      stop("The saved results do not match the current configuration. Choose a new output_dir.")
     }
   }
   saveRDS(list(config = cfg, settings = settings, group_seeds = group_seeds,
@@ -395,7 +394,7 @@ run_study1 <- function(cfg = study1_config) {
   cat(sprintf("Using %d R workers with one thread each.\nStudy 1 runs %d replications per setting for the classical tests.\n",
               cfg$num_cores, cfg$T_sim))
   cat("First-order tests are two-sided. Second-order tests use an upper-tailed normal approximation in high dimensions. No permutations are used.\n")
-  cat("Power uses theoretical cutoffs (theory) or cutoffs from independent H0 simulations (adj). The main tables use alpha = 0.05. Detailed tables also include alpha = 0.01.\n")
+  cat("Power uses theoretical cutoffs (theory) or simulated null quantiles (adj). The main tables report power at 5% and size at 5% and 1%.\n")
   cl <- parallel::makePSOCKcluster(cfg$num_cores)
   on.exit(parallel::stopCluster(cl), add = TRUE)
   parallel::clusterExport(cl, fun_names, envir = fun_env)

@@ -3,17 +3,16 @@ Sys.setenv(OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1",
            BLIS_NUM_THREADS = "1", MKL_DYNAMIC = "FALSE")
 
 size_config <- list(
-  n = 2000L, n1 = 200L, rho = 0.2,
+  n = 2000L, n1 = 20L, rho = 0.2,
   p_values = c(100L, 500L, 1000L, 5000L),
   s_values = c(3, 5, 7), T_sim = 10000L,
-  n_calibration = 2000L, T_calibration = 80L,
   num_cores = 18L, block_size = 512L, seed = 20270101L,
-  output_dir = "high_dimensional_null_size_AR02_n2000_s3_5_7_10000_results"
+  output_dir = "high_dimensional_null_size_AR02_n2000_n1_20_s3_5_7_10000_results"
 )
 
-size_set_seed <- function(p, replication, calibration, cfg) {
+size_set_seed <- function(p, replication, for_xi, cfg) {
   value <- as.double(cfg$seed) + 100000 * p + replication +
-    if (calibration) 1000000000 else 0
+    if (for_xi) 1000000000 else 0
   if (value >= .Machine$integer.max) stop("Seed exceeds R's integer range.")
   set.seed(as.integer(value), kind = "Mersenne-Twister",
            normal.kind = "Inversion", sample.kind = "Rejection")
@@ -29,19 +28,14 @@ size_gaussian_sample <- function(n, p, rho) {
   X
 }
 
-# Sum distances for dcov and IPcov.
-size_kernel_sums <- function(X, weights = NULL, block_size = 512L) {
+# Sum within-group and between-group distances for both kernels.
+size_kernel_sums <- function(X, weights, block_size = 512L) {
   n <- nrow(X)
   norms <- rowSums(X * X)
   starts <- seq.int(1L, n, by = block_size)
   metrics <- c("dcov", "IPcov")
-  if (is.null(weights)) {
-    totals <- squares <- setNames(numeric(2L), metrics)
-    rows <- matrix(0, n, 2L, dimnames = list(NULL, metrics))
-  } else {
-    sums <- setNames(lapply(metrics, function(x)
-      matrix(0, ncol(weights), ncol(weights))), metrics)
-  }
+  sums <- setNames(lapply(metrics, function(x)
+    matrix(0, ncol(weights), ncol(weights))), metrics)
   for (ii in seq_along(starts)) {
     i <- seq.int(starts[ii], min(n, starts[ii] + block_size - 1L))
     Xi <- X[i, , drop = FALSE]
@@ -57,52 +51,44 @@ size_kernel_sums <- function(X, weights = NULL, block_size = 512L) {
       for (metric in metrics) {
         D <- kernels[[metric]]
         if (diagonal_block) diag(D) <- 0
-        if (is.null(weights)) {
-          factor <- if (diagonal_block) 1 else 2
-          totals[metric] <- totals[metric] + factor * sum(D)
-          squares[metric] <- squares[metric] + factor * sum(D * D)
-          rows[i, metric] <- rows[i, metric] + rowSums(D)
-          if (!diagonal_block)
-            rows[j, metric] <- rows[j, metric] + colSums(D)
-        } else {
-          contribution <- crossprod(weights[i, , drop = FALSE],
-                                    D %*% weights[j, , drop = FALSE])
-          sums[[metric]] <- sums[[metric]] + contribution
-          if (!diagonal_block)
-            sums[[metric]] <- sums[[metric]] + t(contribution)
-        }
+        contribution <- crossprod(weights[i, , drop = FALSE],
+                                  D %*% weights[j, , drop = FALSE])
+        sums[[metric]] <- sums[[metric]] + contribution
+        if (!diagonal_block)
+          sums[[metric]] <- sums[[metric]] + t(contribution)
       }
     }
   }
-  if (!is.null(weights)) return(sums)
-  list(total = totals, square = squares, rows = rows)
+  sums
 }
 
-# Estimate both variance components under the null.
-size_calibration_rep <- function(replication, p, cfg) {
-  size_set_seed(p, replication, TRUE, cfg)
-  n <- cfg$n_calibration
-  X <- size_gaussian_sample(n, p, cfg$rho)
-  moments <- size_kernel_sums(X, block_size = cfg$block_size)
-  xi <- 4 * (moments$square - 2 * colSums(moments$rows^2) / (n - 2) +
-               moments$total^2 / ((n - 1) * (n - 2))) / (n * (n - 3))
-  if (any(!is.finite(xi)) || any(xi <= 0))
-    stop("Invalid xi calibration estimate.")
-  xi
+# Estimate xi_{0,2} from two disjoint subsamples of the pooled data.
+size_xi_once <- function(X, n1) {
+  index <- sample.int(nrow(X), 2L * n1)
+  U <- X[index, , drop = FALSE]
+  I <- seq_len(n1)
+  norms <- rowSums(U * U)
+  inner <- tcrossprod(U[I, , drop = FALSE], U)
+  kernels <- list(
+    dcov = sqrt(pmax(outer(norms[I], norms, "+") - 2 * inner, 0)),
+    IPcov = acos(pmin(pmax((1 + inner) /
+      outer(sqrt(1 + norms[I]), sqrt(1 + norms)), -1), 1))
+  )
+  vapply(kernels, function(K) {
+    D <- K[, I, drop = FALSE]
+    m <- rowMeans(K[, n1 + I, drop = FALSE])
+    upper <- upper.tri(D)
+    H <- outer(m, m, "+") - D - 2 * mean(m) + mean(D[upper])
+    4 * mean(H[upper]^2)
+  }, numeric(1))
 }
 
-size_variance_n1T <- function(n0, n1, target, xi02) {
-  probability <- target / n0
-  B2 <- n0 * (n0 - 1) * probability^2
-  B3 <- B2 * (n0 - 2) * probability
-  B4 <- B3 * (n0 - 3) * probability
-  xi02 * (2 * n1 / (n1 - 1) * (B4 + 4 * B3 + 2 * B2) +
-            4 * n1 * (B3 + B2) + 2 * n1^2 * B2) /
-    (target^2 * (target - 1)^2)
+size_variance_n1T <- function(xi02, s) {
+  2 * xi02 * (1 + 1 / s)^2
 }
 
 # Evaluate RIT and BIT on one sample under the null.
-size_simulation_rep <- function(replication, p, xi, cfg) {
+size_simulation_rep <- function(replication, p, cfg) {
   size_set_seed(p, replication, FALSE, cfg)
   n <- cfg$n
   a <- cfg$n1
@@ -111,6 +97,9 @@ size_simulation_rep <- function(replication, p, xi, cfg) {
   methods <- c("RIT", paste0("BIT_s", cfg$s_values))
   X <- size_gaussian_sample(n, p, cfg$rho)
   uniforms <- runif(n0)
+  size_set_seed(p, replication, TRUE, cfg)
+  xi <- size_xi_once(X, a)
+  s <- c(Inf, cfg$s_values)
   weights <- matrix(0, n, 1L + length(methods))
   weights[seq_len(a), 1L] <- 1
   control_rows <- seq.int(a + 1L, n)
@@ -133,7 +122,7 @@ size_simulation_rep <- function(replication, p, xi, cfg) {
         (4 * (m - 1) * (a - 1) * cross - 2 * a * (a - 1) * BB -
            2 * m * (m - 1) * AA) /
         (a * (a - 1) * targets[k] * (targets[k] - 1))
-      variances[metric, k] <- size_variance_n1T(n0, a, targets[k], xi[metric])
+      variances[metric, k] <- size_variance_n1T(xi[metric], s[k])
     }
   }
   Z <- a * statistics / sqrt(variances)
@@ -151,8 +140,9 @@ save_checkpoint <- function(value, path) {
   })
 }
 
-run_phase <- function(cl, p, phase, cfg, xi = NULL) {
-  count <- if (phase == "calibration") cfg$T_calibration else cfg$T_sim
+run_phase <- function(cl, p, cfg) {
+  phase <- "simulation"
+  count <- cfg$T_sim
   folder <- file.path(cfg$output_dir, paste0("p", p))
   dir.create(folder, recursive = TRUE, showWarnings = FALSE)
   values <- vector("list", count)
@@ -172,11 +162,7 @@ run_phase <- function(cl, p, phase, cfg, xi = NULL) {
   if (length(todo)) for (begin in seq.int(1L, length(todo), by = cfg$num_cores)) {
     ids <- todo[seq.int(begin, min(length(todo), begin + cfg$num_cores - 1L))]
     start <- proc.time()[["elapsed"]]
-    batch <- if (phase == "calibration") {
-      parallel::parLapply(cl, ids, size_calibration_rep, p = p, cfg = cfg)
-    } else {
-      parallel::parLapply(cl, ids, size_simulation_rep, p = p, xi = xi, cfg = cfg)
-    }
+    batch <- parallel::parLapply(cl, ids, size_simulation_rep, p = p, cfg = cfg)
     seconds <- proc.time()[["elapsed"]] - start
     save_checkpoint(list(ids = as.integer(ids), values = batch, seconds = seconds),
                     file.path(folder, sprintf("%s_%06d_%06d.rds", phase, min(ids), max(ids))))
@@ -194,9 +180,8 @@ run_phase <- function(cl, p, phase, cfg, xi = NULL) {
 # Estimate empirical size across feature dimensions.
 run_simulation <- function(cfg = size_config) {
   stopifnot(cfg$n1 >= 4L, cfg$n - cfg$n1 >= 4L,
-            abs(cfg$rho) < 1, cfg$n_calibration >= 4L,
+            abs(cfg$rho) < 1,
             cfg$T_sim >= 2L, cfg$T_sim < 100000L,
-            cfg$T_calibration >= 2L, cfg$T_calibration < 100000L,
             cfg$num_cores >= 1L, cfg$block_size >= 1L,
             all(cfg$p_values >= 1L), !anyDuplicated(cfg$p_values),
             all(cfg$s_values >= 1), !anyDuplicated(cfg$s_values),
@@ -204,7 +189,7 @@ run_simulation <- function(cfg = size_config) {
   dir.create(cfg$output_dir, recursive = TRUE, showWarnings = FALSE)
   cfg$output_dir <- normalizePath(cfg$output_dir, winslash = "/", mustWork = TRUE)
   functions <- c("size_set_seed", "size_gaussian_sample", "size_kernel_sums",
-                 "size_calibration_rep", "size_variance_n1T", "size_simulation_rep")
+                 "size_xi_once", "size_variance_n1T", "size_simulation_rep")
   settings <- list(parameters = cfg[setdiff(names(cfg), c("num_cores", "output_dir"))],
                    R = R.version.string, BLAS = unname(extSoftVersion()["BLAS"]),
                    code = lapply(functions, function(name)
@@ -226,9 +211,7 @@ run_simulation <- function(cfg = size_config) {
   cat(sprintf("H0 only: n=%d, n1=%d, AR(%.1f), %d replications, %d workers.\n",
               cfg$n, cfg$n1, cfg$rho, cfg$T_sim, cfg$num_cores))
   for (p in cfg$p_values) {
-    calibration <- run_phase(cl, p, "calibration", cfg)
-    xi <- colMeans(do.call(rbind, calibration$values))
-    simulation <- run_phase(cl, p, "simulation", cfg, xi)
+    simulation <- run_phase(cl, p, cfg)
     Z <- do.call(rbind, lapply(simulation$values, function(x) as.vector(t(x))))
     p_values <- matrix(pnorm(Z, lower.tail = FALSE), nrow = nrow(Z), ncol = ncol(Z))
     methods <- c("RIT", paste0("BIT_s", cfg$s_values))
@@ -239,8 +222,7 @@ run_simulation <- function(cfg = size_config) {
       size_05 = colMeans(p_values <= .05), size_01 = colMeans(p_values <= .01)
     )
     timings[[as.character(p)]] <- data.frame(
-      p = p, calibration_sec = calibration$seconds, simulation_sec = simulation$seconds,
-      total_hours = (calibration$seconds + simulation$seconds)/3600)
+      p = p, simulation_sec = simulation$seconds, total_hours = simulation$seconds/3600)
     write.csv(do.call(rbind, summaries), file.path(cfg$output_dir, "size_summary.csv"), row.names = FALSE)
     write.csv(do.call(rbind, timings), file.path(cfg$output_dir, "runtime_summary.csv"), row.names = FALSE)
     print(summaries[[as.character(p)]], row.names = FALSE)

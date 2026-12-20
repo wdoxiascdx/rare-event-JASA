@@ -7,13 +7,12 @@ cmp_config <- list(
   T_sim = 5000L,
   B_perm = 1000L,
   ess_k = 11L,
-  n_calibration = 1000L, T_calibration = 80L,
   block_size = 512L,
   num_cores = 18L,
   checkpoint_every = 20L,
   seed = 20261125L,
   rng_kind = c("Mersenne-Twister", "Inversion", "Rejection"),
-  output_dir = "bit_vs_full_n1000_2000_n1_20_30_50_power5000"
+  output_dir = "study4_power_time_results"
 )
 
 cmp_cpp_source <- '
@@ -232,23 +231,20 @@ cmp_cross <- function(X, W, metric, block_size) {
   total
 }
 
-cmp_xi_once <- function(i,cfg) {
-  do.call(RNGkind,as.list(cfg$rng_kind))
-  set.seed(cfg$seed+1000000000L+i)
-  X <- cmp_X(cfg$n_calibration,cfg); n <- nrow(X)
-  vapply(c("dcor","ipcor"),function(metric) {
-    M <- cmp_within(X,metric,cfg$block_size,TRUE)
-    4*(M$square-2*sum(M$rows^2)/(n-2)+M$total^2/((n-1)*(n-2)))/(n*(n-3))
-  },numeric(1))
+# Estimate xi_{0,2} from two disjoint subsamples of the pooled data.
+cmp_xi_once <- function(X,n1,metric) {
+  index <- sample.int(nrow(X),2L*n1)
+  A <- X[index[seq_len(n1)],,drop=FALSE]
+  B <- X[index[n1+seq_len(n1)],,drop=FALSE]
+  D <- cmp_distance(A,A,metric)
+  m <- rowMeans(cmp_distance(A,B,metric))
+  upper <- upper.tri(D)
+  H <- outer(m,m,"+")-D-2*mean(m)+mean(D[upper])
+  4*mean(H[upper]^2)
 }
 
-cmp_variance <- function(n,n1,target,xi02) {
-
-  n0 <- n-n1; prob <- target/n0
-  B2 <- n0*(n0-1)*prob^2
-  B3 <- B2*(n0-2)*prob; B4 <- B3*(n0-3)*prob
-  (2*xi02*n1/(n1-1)*(B4+4*B3+2*B2) +
-     16*(xi02/4)*n1*(B3+B2) + 2*xi02*n1^2*B2)/(target^2*(target-1)^2)
+cmp_variance <- function(s,xi02) {
+  2*xi02*(1+1/s)^2
 }
 
 # Compute the BIT statistic for the selected kernel.
@@ -262,7 +258,7 @@ cmp_bit_stat <- function(X,y,target,metric,cfg) {
     (a*(a-1)*target*(target-1))
 }
 
-# Run the ball divergence permutation test.
+# Compute ball divergence with optional permutation testing.
 cmp_ball <- function(X,y,B,seed) {
   saved_seed <- .Random.seed
   on.exit(assign(".Random.seed",saved_seed,envir=.GlobalEnv))
@@ -289,8 +285,8 @@ cmp_test <- function(X,y,method,n,n1,target,xi,cfg,seed,stat_only=FALSE) {
   if (grepl("^BIT-",method)) {
     metric <- if (grepl("IPcov",method,fixed=TRUE)) "ipcor" else "dcor"
     answer$statistic <- cmp_bit_stat(X,y,target,metric,cfg)
-    answer$xi02_used <- xi[[metric]]
-    answer$variance_n1T <- cmp_variance(n,n1,target,answer$xi02_used)
+    answer$xi02_used <- xi
+    answer$variance_n1T <- cmp_variance(cfg$s_multiplier*log(n),answer$xi02_used)
     answer$Z <- n1*answer$statistic/sqrt(answer$variance_n1T)
     answer$critical_stat_05 <- qnorm(.95)*sqrt(answer$variance_n1T)/n1
     answer$p_value <- pnorm(answer$Z,lower.tail=FALSE)
@@ -352,10 +348,10 @@ cmp_jobs <- function() {
   }))
 }
 
-# Generate the data and time one test.
-cmp_one_test <- function(replication,g,job,cfg,xi) {
+# Generate one sample and time the selected test.
+cmp_one_test <- function(replication,g,job,cfg) {
   do.call(RNGkind,as.list(cfg$rng_kind))
-  n <- g$n; n1 <- g$n1; target <- cfg$s_multiplier*log(n)*n1
+  n <- g$n; n1 <- g$n1; target <- floor(cfg$s_multiplier*log(n)*n1)
   scenario <- job$scenario_id; input <- job$input; method <- job$method
   data_seed <- cmp_seed(g$id,replication,scenario,0L,0L,cfg)
   bit_selection_seed <- NA_integer_
@@ -375,6 +371,12 @@ cmp_one_test <- function(replication,g,job,cfg,xi) {
   test_seed <- cmp_seed(g$id,replication,scenario,job$slot,0L,cfg)
   gc(FALSE)
   start <- proc.time()[["elapsed"]]
+  xi <- NULL
+  if (input=="bit") {
+    set.seed(cmp_seed(g$id,replication,scenario,2L,0L,cfg))
+    metric <- if (grepl("IPcov",method,fixed=TRUE)) "ipcor" else "dcor"
+    xi <- cmp_xi_once(dat$X,n1,metric)
+  }
   X <- dat$X[ids,,drop=FALSE]; y <- dat$y[ids]
   method_target <- if (input=="full") n-n1 else target
   v <- cmp_test(X,y,method,n,n1,method_target,xi,cfg,test_seed)
@@ -485,7 +487,6 @@ cmp_publish_snapshot <- function(results,cfg,name,n_values=NULL,show=FALSE) {
           digits=5,row.names=FALSE)
     cat("\nResults stored in data frame ",name,"\nCSV saved to ",file.path(cfg$output_dir,paste0(name,".csv")),"\n",sep="")
     flush.console()
-    if (interactive()) try(utils::View(z,title=name),silent=TRUE)
   }
   invisible(z)
 }
@@ -501,7 +502,7 @@ cmp_run <- function(cfg=cmp_config) {
   cfg <- modifyList(cmp_config,cfg)
   do.call(RNGkind,as.list(cfg$rng_kind))
   stopifnot(cfg$p>=cfg$signal_dimensions,abs(cfg$rho)<1,
-    cfg$n_calibration>3L,cfg$T_calibration>0L,cfg$T_sim>0L,cfg$T_sim<10000L,
+    cfg$T_sim>0L,cfg$T_sim<10000L,
     cfg$B_perm>0L,cfg$ess_k>0L,cfg$checkpoint_every>0L,cfg$num_cores>=1L)
   grid <- expand.grid(n=cfg$n_values,n1=cfg$n1_values)
 
@@ -515,14 +516,14 @@ cmp_run <- function(cfg=cmp_config) {
     all(jobs$input==ifelse(grepl("^BIT-",jobs$method),"bit","full")))
   stopifnot(nrow(grid)>0L,!anyDuplicated(grid[,c("n","n1")]),
     all(grid$n<=3000L),all(grid$n1>=2L),
-    all(cfg$s_multiplier*log(grid$n)*grid$n1<grid$n-grid$n1),
-    all(cfg$s_multiplier*log(grid$n)*grid$n1>1),nrow(grid)<30L,
+    all(floor(cfg$s_multiplier*log(grid$n)*grid$n1)<grid$n-grid$n1),
+    all(floor(cfg$s_multiplier*log(grid$n)*grid$n1)>1),nrow(grid)<30L,
     cfg$seed>0,cfg$seed<100000000L)
   cores <- parallel::detectCores(logical=TRUE)
   cfg$requested_num_cores <- cfg$num_cores
 
   cfg$num_cores <- as.integer(cfg$num_cores)
-  message(sprintf("Using %d R workers with one thread per test.",cfg$num_cores))
+  message(sprintf("Using %d R workers.",cfg$num_cores))
   dir.create(cfg$output_dir,recursive=TRUE,showWarnings=FALSE)
   cfg$output_dir <- normalizePath(cfg$output_dir,winslash="/",mustWork=TRUE)
 
@@ -562,9 +563,9 @@ cmp_run <- function(cfg=cmp_config) {
   signature_file <- file.path(checkpoint_dir,"run_signature.rds")
   if (file.exists(signature_file)) {
     if (!identical(readRDS(signature_file),run_signature))
-      stop("The settings, calculations, R version, package versions or worker count have changed. Choose a new output_dir.")
+      stop("The saved run signature does not match the current configuration. Choose a new output_dir.")
   } else if (length(list.files(checkpoint_dir,pattern="[.]rds$"))) {
-    stop("An earlier version created these checkpoints. Choose a new output_dir.")
+    stop("The checkpoint signature is missing. Choose a new output_dir.")
   }
   saveRDS(run_signature,signature_file)
   file.copy(snapshot,file.path(cfg$output_dir,"implementation_snapshot.R"),overwrite=TRUE)
@@ -599,32 +600,6 @@ cmp_run <- function(cfg=cmp_config) {
     if (is.null(cl)) lapply(ids,FUN,...) else parallel::parLapply(cl,ids,FUN,...)
   }
 
-  xi_signature <- cfg[c("p","rho","n_calibration","T_calibration","block_size","seed","rng_kind")]
-  xi_file <- file.path(checkpoint_dir,"xi.rds")
-  if (file.exists(xi_file)) {
-    calibration <- readRDS(xi_file)
-    if (!identical(calibration$signature,xi_signature)) stop("The xi settings have changed. Choose a new output_dir.")
-  } else {
-    message("Independent xi calibration uses ",cfg$T_calibration," replications without estimating test size.")
-    start <- proc.time()[["elapsed"]]
-    values <- apply_jobs(seq_len(cfg$T_calibration),cmp_xi_once,cfg=cfg)
-    values <- do.call(rbind,values)
-    calibration <- list(signature=xi_signature,xi=colMeans(values),values=values,
-      seconds=proc.time()[["elapsed"]]-start,num_cores=cfg$num_cores)
-    saveRDS(calibration,xi_file)
-  }
-  xi <- calibration$xi
-  if (any(!is.finite(xi) | xi<=0)) stop("The calibrated xi must be finite and positive. Check the calibration settings.")
-  xi_MCSE <- apply(calibration$values,2,sd)/sqrt(cfg$T_calibration)
-  write.csv(data.frame(p=cfg$p,rho=cfg$rho,n_calibration=cfg$n_calibration,
-    T_calibration=cfg$T_calibration,xi02_dcor=xi[["dcor"]],xi02_ipcor=xi[["ipcor"]],
-    xi_MCSE_dcor=xi_MCSE[["dcor"]],xi_MCSE_ipcor=xi_MCSE[["ipcor"]],
-    num_cores=calibration$num_cores,variance_source="independent_null_MC",
-    shared_xi_setup_wall_sec=calibration$seconds),
-    file.path(cfg$output_dir,"xi_calibration.csv"),row.names=FALSE)
-  write.csv(data.frame(replication=seq_len(cfg$T_calibration),
-    seed=cfg$seed+1000000000L+seq_len(cfg$T_calibration),calibration$values),
-    file.path(cfg$output_dir,"xi_calibration_replications.csv"),row.names=FALSE)
   capture.output(sessionInfo(),file=file.path(cfg$output_dir,"sessionInfo.txt"))
   summaries <- list(); results <- NULL
   for (g_index in seq_len(nrow(grid))) {
@@ -636,13 +611,13 @@ cmp_run <- function(cfg=cmp_config) {
     for (j in seq_len(nrow(jobs))) {
       job <- jobs[j,]
       label <- paste(job$scenario,job$input,job$method,sep="_")
-      signature <- list(run=run_signature,grid=g,job=job,xi=xi)
+      signature <- list(run=run_signature,grid=g,job=job)
       checkpoint <- file.path(checkpoint_dir,paste0(setting,"_",label,".rds"))
       state <- list(signature=signature,rows=list(),simulation_wall_sec=0)
       if (file.exists(checkpoint)) {
         state <- readRDS(checkpoint)
         if (!identical(state$signature,signature))
-          stop("The simulation or worker count has changed. Choose a new output_dir for checkpoint ",checkpoint)
+          stop("Incompatible checkpoint. Choose a new output_dir. Checkpoint file: ",checkpoint)
         if (length(state$rows)>cfg$T_sim)
           stop("T_sim is below the saved replication count. Restore T_sim or choose a new output_dir.")
       }
@@ -652,7 +627,7 @@ cmp_run <- function(cfg=cmp_config) {
 
       if (length(state$rows)==0L) {
         start <- proc.time()[["elapsed"]]
-        state$rows[[1L]] <- cmp_one_test(1L,g,job,cfg,xi)
+        state$rows[[1L]] <- cmp_one_test(1L,g,job,cfg)
         state$simulation_wall_sec <- proc.time()[["elapsed"]]-start
         saveRDS(state,checkpoint)
       }
@@ -664,7 +639,7 @@ cmp_run <- function(cfg=cmp_config) {
       if (length(todo)) for (offset in seq.int(1L,length(todo),by=cfg$num_cores)) {
         ids <- todo[offset:min(length(todo),offset+cfg$num_cores-1L)]
         start <- proc.time()[["elapsed"]]
-        batch <- apply_jobs(ids,cmp_one_test,g=g,job=job,cfg=cfg,xi=xi)
+        batch <- apply_jobs(ids,cmp_one_test,g=g,job=job,cfg=cfg)
         batch_sec <- proc.time()[["elapsed"]]-start
         state$rows[ids] <- batch
         state$simulation_wall_sec <- state$simulation_wall_sec+batch_sec
@@ -702,7 +677,6 @@ cmp_run <- function(cfg=cmp_config) {
     unique_method_scenario_batches=nrow(all_results),
     completed_hypothesis_tests=sum(all_results$n_rep),
     cumulative_power_simulation_wall_sec=sum(all_results$power_simulation_wall_sec),
-    shared_xi_setup_wall_sec=calibration$seconds,
     script_wall_sec_this_run=proc.time()[["elapsed"]]-run_start),
     file.path(cfg$output_dir,"overall_runtime.csv"),row.names=FALSE)
   writeLines(c(
@@ -714,9 +688,9 @@ cmp_run <- function(cfg=cmp_config) {
     "power_by_example.csv reports the 60 batches separately by example.",
     "For n1 = 20, results_first_two.csv and the matching data frame contain 10 rows covering both sample sizes. The remaining settings run automatically.",
     "The files results_n1_20.csv, results_n1_30.csv and results_n1_50.csv each cover both sample sizes for one n1. Each file and its matching data frame contain 10 rows.",
-    "total_time_sec sums the elapsed times for the two examples. Single-test and calibration times are recorded separately.",
+    "total_time_sec sums the elapsed times for the two examples. BIT timings include variance estimation.",
     "replications/ stores test results and timings. checkpoints/ supports resuming a run with the same settings.",
-    "This study excludes full-sample RIT, comparisons at equal sampling fractions and comparisons on identical observations. Test size and size-adjusted power are outside its scope."
+    "Within each example and replication, all five methods share the same generated data. Both BIT tests use the same sampled controls."
   ),file.path(cfg$output_dir,"README.txt"),useBytes=TRUE)
   cat("\nCompleted the comparison of all five methods.\n")
   print(results[,c("n","n1","method","power_example1","power_example2",
