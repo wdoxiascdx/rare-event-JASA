@@ -5,9 +5,9 @@ Sys.setenv(OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1",
 size_config <- list(
   n = 2000L, n1 = 20L, rho = 0.2,
   p_values = c(100L, 500L, 1000L, 5000L),
-  s_values = c(3, 5, 7), T_sim = 10000L,
-  num_cores = 18L, block_size = 512L, seed = 20270101L,
-  output_dir = "high_dimensional_null_size_AR02_n2000_n1_20_s3_5_7_10000_results"
+  s_values = c(3, 5, 7), T_sim = 5000L,
+  num_cores = 18L, block_size = 512L, seed = 20275101L,
+  output_dir = "high_dimensional_null_size_AR02_n2000_n1_20_s3_5_7_5000_results"
 )
 
 size_set_seed <- function(p, replication, for_xi, cfg) {
