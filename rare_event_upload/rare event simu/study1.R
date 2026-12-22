@@ -5,7 +5,7 @@ study1_config <- list(
   study1_first_n1 = c(50L, 100L, 200L, 500L),
   study1_second_n = c(200L, 500L, 1000L, 2000L, 5000L),
   study1_second_fixed_n1 = 50L, study1_second_fixed_n = 5000L,
-  study1_second_n1 = c(30L, 50L, 100L),
+  study1_second_n1 = c(20L, 30L, 50L, 100L),
   first_mean_shift = 0.20, first_logistic_beta = 0.20,
   p = 50L, rho = 0.2, active_p = 10L,
   second_mean_shift = 0.25, second_logistic_beta = 0.2,
@@ -35,7 +35,6 @@ s1_settings <- function(cfg) {
   }
   out <- do.call(rbind, out); rownames(out) <- NULL
   out$setting_id <- seq_len(nrow(out))
-  out$setting_id <- out$setting_id + as.integer(out$setting_id >= 14L)
   out
 }
 
